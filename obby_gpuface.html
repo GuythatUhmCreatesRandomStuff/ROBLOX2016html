@@ -1,0 +1,958 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Offline Obby Viewer (GPU face cull)</title>
+<style>
+  html, body {
+    margin: 0; height: 100%; overflow: hidden; background: #87ceeb;
+    font: 13px system-ui, sans-serif;
+    touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  .panel { position: fixed; background: rgba(0,0,0,.6); color: #fff; border-radius: 8px; padding: 10px 12px; z-index: 10; }
+  #ui { left: 10px; top: 10px; max-width: 340px; max-height: calc(100vh - 20px); overflow-y: auto; }
+  #uiHeader { display: flex; justify-content: space-between; align-items: center; gap: 10px; cursor: pointer; }
+  #uiBody.collapsed { display: none; }
+  #ui button { font: inherit; margin: 3px 4px 3px 0; padding: 4px 9px; border-radius: 5px; border: 0; background: #2563eb; color: #fff; cursor: pointer; }
+  #ui button.active { background: #15803d; }
+  #ui input[type=file] { margin: 4px 0; max-width: 100%; }
+  #ui label { display: block; margin-top: 6px; font-size: 12px; }
+  #ui input[type=range], #ui select, #ui input[type=number] { width: 100%; font: inherit; }
+  #ui input[type=number] { width: 80px; }
+  #status { margin-top: 6px; color: #ddd; font-size: 12px; }
+  #hud { right: 10px; top: 10px; white-space: pre; font-family: ui-monospace, monospace; font-size: 12px; font-variant-numeric: tabular-nums; pointer-events: none; }
+  #help { left: 10px; bottom: 10px; font-size: 12px; color: #eee; pointer-events: none; }
+  #msg { position: fixed; left: 50%; top: 18%; transform: translateX(-50%); color: #fff; font-size: 28px; font-weight: 700; text-shadow: 0 2px 6px #000; display: none; pointer-events: none; z-index: 15; }
+
+  /* Mobile Controls */
+  #mobileControls { display: none; position: fixed; inset: 0; pointer-events: none; z-index: 20; }
+  #joystick {
+    position: fixed; left: max(20px, env(safe-area-inset-left)); bottom: max(20px, env(safe-area-inset-bottom));
+    width: 120px; height: 120px; border-radius: 50%;
+    background: rgba(0, 0, 0, 0.3); border: 2px solid rgba(255, 255, 255, 0.45);
+    pointer-events: auto; touch-action: none;
+  }
+  #stickKnob {
+    position: absolute; left: 50%; top: 50%;
+    width: 50px; height: 50px; border-radius: 50%;
+    background: rgba(255, 255, 255, 0.75);
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+  }
+  #btnJump {
+    position: fixed; right: max(24px, env(safe-area-inset-right)); bottom: max(30px, env(safe-area-inset-bottom));
+    width: 84px; height: 84px; border-radius: 50%;
+    background: rgba(37, 99, 235, 0.65); border: 2px solid rgba(255, 255, 255, 0.6);
+    color: #fff; font: 700 15px system-ui, sans-serif;
+    pointer-events: auto; touch-action: none;
+  }
+  #btnJump:active { background: rgba(37, 99, 235, 0.9); transform: scale(0.95); }
+
+  @media (pointer: coarse), (max-width: 820px) {
+    #mobileControls { display: block; }
+    #help { display: none; }
+    #hud { font-size: 10px; padding: 6px 8px; }
+    #ui { max-width: 240px; padding: 8px 10px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div class="panel" id="ui">
+  <div id="uiHeader">
+    <b>Offline obby viewer</b>
+    <button id="btnToggleUi" type="button" style="padding:2px 7px; font-size:11px; margin:0;">Hide</button>
+  </div>
+  <div id="uiBody">
+    <input type="file" id="file" accept=".rbxlx,.xml">
+    <div>
+      <button id="btnSample">Sample course</button>
+      <button id="btnReset">Respawn (R)</button>
+      <button id="btnShiftLock" type="button" aria-pressed="false">Shift Lock (Shift)</button>
+      <button id="btnStress">+2000 parts</button>
+      <button id="btnClearStress">Clear stress</button>
+      <button id="btnGpu">GPU test (3 s)</button>
+    </div>
+    <label>Face mode
+      <select id="faces">
+        <option value="exact" selected>Exact: 3 faces toward camera</option>
+        <option value="safe">Safe: cull only faces the eye is clearly behind</option>
+        <option value="off">Off: all 6 faces</option>
+      </select>
+    </label>
+    <label>Safe margin (studs)
+      <input type="number" id="margin" value="1" min="0" step="0.25">
+    </label>
+    <label>Draw distance: <span id="ddLbl">800</span> studs
+      <input type="range" id="dd" min="100" max="2000" step="50" value="800">
+    </label>
+    <div id="status"></div>
+  </div>
+</div>
+
+<div class="panel" id="hud"></div>
+<div id="msg">You made it!</div>
+<div class="panel" id="help">WASD move · Space jump · drag to orbit · Shift shift-lock · R respawn</div>
+
+<div id="mobileControls">
+  <div id="joystick"><div id="stickKnob"></div></div>
+  <button id="btnJump" type="button">JUMP</button>
+</div>
+
+<script>
+'use strict';
+
+// ---------- constants and limits ----------
+const PLAYER_R = 1.5, WALK = 16, GRAV = 196.2, JUMP = 50, JUMP_ACCEL = 900, PHYS_DT = 1 / 120;
+const PLAYER_HALF = [PLAYER_R * 0.75, PLAYER_R, PLAYER_R * 1.2];
+const PLAYER_BS = Math.hypot(...PLAYER_HALF);
+const RUN_RESPONSE = 12, RUN_ACCEL = 90;
+const FREEFALL_RESPONSE = 12, FREEFALL_ACCEL = 25;
+const FREEFALL_MOMENTUM_INFLUENCE = 0.95, FREEFALL_VELOCITY_DECAY = 0.05;
+const BALANCE_P = 2250, BALANCE_D = 50, BALANCE_MAX_ACCEL = 4000, MAX_BODY_TILT = 0.35;
+const PLAYER_TURN_SPEED = 8, COLLISION_TILT = 0.015;
+const MAX_FILE = 50 * 1024 * 1024;   // refuse files over 50 MB
+const MAX_PARTS = 20000;             // stop parsing after this many parts
+const ALLOWED = new Set(['Part', 'SpawnLocation']);   // regular parts only
+const IDENT = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+const CORNERS = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+const VERTS_PER_CUBE = 24, MAX_VERTS_PER_BATCH = 65535;   // Uint16 indices, works in WebGL1 and WebGL2
+const FLOATS_PER_VERT = 10;                                // pos(3) normal(3) color(4)
+const STRIDE = FLOATS_PER_VERT * 4;                        // bytes
+const CELL = 64;                                           // spatial cell size in studs (XZ grid)
+const FACE_MODE = { off: 0, exact: 1, safe: 2 };
+
+// ---------- helpers ----------
+const $ = id => document.getElementById(id);
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const status = t => { $('status').textContent = t; };
+
+// ---------- canvas and WebGL ----------
+const canvas = $('c');
+const gl = canvas.getContext('webgl', { antialias: true });
+if (!gl) { status('WebGL is not available in this browser.'); throw new Error('no WebGL'); }
+
+const gpuName = (() => {
+  const d = gl.getExtension('WEBGL_debug_renderer_info');
+  return d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+})();
+
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+
+const prog = gl.createProgram();
+gl.attachShader(prog, compile(gl.VERTEX_SHADER, `
+  attribute vec3 aPos;
+  attribute vec3 aNormal;
+  attribute vec4 aColor;
+  uniform mat4 uVP;
+  uniform vec3 uEye;
+  uniform float uMode;     // 0 off, 1 exact, 2 safe
+  uniform float uMargin;
+  varying vec3 vN;
+  varying vec4 vCol;
+  void main() {
+    float sd = dot(aNormal, uEye - aPos);
+    float threshold = uMode > 1.5 ? -uMargin : 0.0;
+    bool hidden = uMode > 0.5 && sd < threshold;
+    if (hidden) {
+      gl_Position = vec4(0.0, 0.0, -2.0, 1.0);   // z/w < -1: clipped, no fragments
+    } else {
+      gl_Position = uVP * vec4(aPos, 1.0);
+    }
+    vN = aNormal;
+    vCol = aColor;
+  }`));
+gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, `
+  precision mediump float;
+  uniform vec3 uLight;
+  varying vec3 vN;
+  varying vec4 vCol;
+  void main() {
+    float d = max(dot(normalize(vN), normalize(uLight)), 0.0);
+    gl_FragColor = vec4(vCol.rgb * (0.45 + 0.55 * d), vCol.a);
+  }`));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+
+const loc = {
+  pos: gl.getAttribLocation(prog, 'aPos'),
+  nrm: gl.getAttribLocation(prog, 'aNormal'),
+  col: gl.getAttribLocation(prog, 'aColor'),
+  vp: gl.getUniformLocation(prog, 'uVP'),
+  eye: gl.getUniformLocation(prog, 'uEye'),
+  mode: gl.getUniformLocation(prog, 'uMode'),
+  margin: gl.getUniformLocation(prog, 'uMargin'),
+  light: gl.getUniformLocation(prog, 'uLight'),
+};
+gl.uniform3f(loc.light, 0.4, 1.0, 0.3);
+gl.enableVertexAttribArray(loc.pos);
+gl.enableVertexAttribArray(loc.nrm);
+gl.enableVertexAttribArray(loc.col);
+
+gl.enable(gl.DEPTH_TEST);
+gl.enable(gl.BLEND);
+gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+gl.clearColor(0.53, 0.81, 0.92, 1);
+
+function bindVertexBuffer(vbo) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.vertexAttribPointer(loc.pos, 3, gl.FLOAT, false, STRIDE, 0);
+  gl.vertexAttribPointer(loc.nrm, 3, gl.FLOAT, false, STRIDE, 12);
+  gl.vertexAttribPointer(loc.col, 4, gl.FLOAT, false, STRIDE, 24);
+}
+
+// ---------- matrices ----------
+const PROJ = new Float32Array(16);
+const VIEW = new Float32Array(16);
+const VP = new Float32Array(16);
+const PLANES = new Float32Array(24);
+
+function setPerspective(out, fovy, aspect, near, far) {
+  const f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
+  out.set([f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0]);
+}
+function setLookAt(out, e, t) {
+  let zx = e[0] - t[0], zy = e[1] - t[1], zz = e[2] - t[2];
+  let l = Math.hypot(zx, zy, zz) || 1; zx /= l; zy /= l; zz /= l;
+  let xx = zz, xy = 0, xz = -zx;
+  l = Math.hypot(xx, xy, xz) || 1; xx /= l; xy /= l; xz /= l;
+  const yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+  out[0] = xx; out[1] = yx; out[2] = zx; out[3] = 0;
+  out[4] = xy; out[5] = yy; out[6] = zy; out[7] = 0;
+  out[8] = xz; out[9] = yz; out[10] = zz; out[11] = 0;
+  out[12] = -(xx * e[0] + xy * e[1] + xz * e[2]);
+  out[13] = -(yx * e[0] + yy * e[1] + yz * e[2]);
+  out[14] = -(zx * e[0] + zy * e[1] + zz * e[2]);
+  out[15] = 1;
+}
+function mulInto(out, a, b) {
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+    let s = 0;
+    for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+    out[c * 4 + r] = s;
+  }
+  return out;
+}
+function frustumPlanesInto(out, m) {
+  for (let k = 0; k < 6; k++) {
+    const r = k >> 1, s = (k & 1) ? -1 : 1;
+    const a = m[3] + s * m[r], b = m[7] + s * m[4 + r], c = m[11] + s * m[8 + r], d = m[15] + s * m[12 + r];
+    const l = Math.hypot(a, b, c) || 1;
+    out[k * 4] = a / l; out[k * 4 + 1] = b / l; out[k * 4 + 2] = c / l; out[k * 4 + 3] = d / l;
+  }
+  return out;
+}
+function aabbVisible(planes, mn, mx) {
+  for (let k = 0; k < 6; k++) {
+    const a = planes[k * 4], b = planes[k * 4 + 1], c = planes[k * 4 + 2], d = planes[k * 4 + 3];
+    const x = a >= 0 ? mx[0] : mn[0];
+    const y = b >= 0 ? mx[1] : mn[1];
+    const z = c >= 0 ? mx[2] : mn[2];
+    if (a * x + b * y + c * z + d < 0) return false;
+  }
+  return true;
+}
+
+// ---------- scene and player state ----------
+let scene = [];
+let colliders = [];
+let batches = [];
+let spawn = [0, 5, 0], killY = -100, finishC = null, won = false;
+let pos = [0, 5, 0], vel = [0, 0, 0], grounded = false, jumping = false;
+const freefallMomentum = [0, 0];
+let playerYaw = 0, playerPitch = 0, playerRoll = 0;
+let playerPitchVelocity = 0, playerRollVelocity = 0;
+const PLAYER_ROT = new Float32Array(9);
+let yaw = 0, pitch = 0.35, shiftLock = false, pointerLocked = false;
+let drawDistance = 800;
+let faceMode = FACE_MODE.exact, faceMargin = 1.0;
+const keys = {};
+let joyVec = [0, 0];      // mobile thumbstick vector (-1..1 for x, y)
+let mobileJump = false;   // mobile jump button state
+let stats = { visible: 0, total: 0, partsDrawn: 0, partsTotal: 0 };
+
+function addPart(rec, collide, stress = false) {
+  const h = rec.size.map(s => Math.max(0.05, Math.abs(s)) / 2);
+  const alpha = clamp(1 - rec.transparency, 0, 1);
+  scene.push({
+    p: rec.p, R: rec.R, h, color: rec.color, alpha, collide, stress,
+    render: alpha > 0.05,
+    bs: Math.hypot(h[0], h[1], h[2]),
+  });
+  if (collide) colliders.push(scene[scene.length - 1]);
+}
+
+function respawn() {
+  pos = spawn.slice(); vel = [0, 0, 0]; grounded = false; jumping = false;
+  freefallMomentum[0] = 0; freefallMomentum[1] = 0;
+  playerYaw = yaw; playerPitch = 0; playerRoll = 0;
+  playerPitchVelocity = 0; playerRollVelocity = 0;
+  updatePlayerRotationMatrix();
+}
+
+// ---------- batching by cell ----------
+function appendCube(pt, verts, idx, base) {
+  const R = pt.R, h = pt.h, c = pt.p, col = pt.color, a = pt.alpha;
+  let q = base;
+  for (let ax = 0; ax < 3; ax++) for (const s of [-1, 1]) {
+    const b = (ax + 1) % 3, cc = (ax + 2) % 3;
+    const n = [0, 0, 0]; n[ax] = s;
+    const wn = [
+      R[0] * n[0] + R[1] * n[1] + R[2] * n[2],
+      R[3] * n[0] + R[4] * n[1] + R[5] * n[2],
+      R[6] * n[0] + R[7] * n[1] + R[8] * n[2],
+    ];
+    const faceStart = q;
+    for (const [u, v] of CORNERS) {
+      const lp = [0, 0, 0];
+      lp[ax] = s * h[ax]; lp[b] = u * h[b]; lp[cc] = v * h[cc];
+      const wp = [
+        R[0] * lp[0] + R[1] * lp[1] + R[2] * lp[2] + c[0],
+        R[3] * lp[0] + R[4] * lp[1] + R[5] * lp[2] + c[1],
+        R[6] * lp[0] + R[7] * lp[1] + R[8] * lp[2] + c[2],
+      ];
+      verts.push(wp[0], wp[1], wp[2], wn[0], wn[1], wn[2], col[0], col[1], col[2], a);
+      q++;
+    }
+    idx.push(faceStart, faceStart + 1, faceStart + 2, faceStart, faceStart + 2, faceStart + 3);
+  }
+}
+
+function buildBatches() {
+  for (const b of batches) { gl.deleteBuffer(b.vbo); gl.deleteBuffer(b.ibo); }
+  batches = [];
+
+  const cells = new Map();
+  for (const pt of scene) {
+    if (!pt.render) continue;
+    const key = Math.floor(pt.p[0] / CELL) + ',' + Math.floor(pt.p[2] / CELL);
+    if (!cells.has(key)) cells.set(key, []);
+    cells.get(key).push(pt);
+  }
+
+  for (const list of cells.values()) {
+    let verts = [], idx = [], vc = 0, n = 0;
+    let mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+    const flush = () => {
+      if (vc === 0) return;
+      const vbo = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+      const ibo = gl.createBuffer();
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
+      batches.push({ vbo, ibo, count: idx.length, parts: n, min: mn, max: mx });
+      verts = []; idx = []; vc = 0; n = 0;
+      mn = [Infinity, Infinity, Infinity]; mx = [-Infinity, -Infinity, -Infinity];
+    };
+    for (const pt of list) {
+      if (vc + VERTS_PER_CUBE > MAX_VERTS_PER_BATCH) flush();
+      appendCube(pt, verts, idx, vc);
+      vc += VERTS_PER_CUBE; n++;
+      for (let i = 0; i < 3; i++) {
+        mn[i] = Math.min(mn[i], pt.p[i] - pt.bs);
+        mx[i] = Math.max(mx[i], pt.p[i] + pt.bs);
+      }
+    }
+    flush();
+  }
+}
+
+const playerVBO = gl.createBuffer();
+const playerIBO = gl.createBuffer();
+const playerTemplate = new Float32Array(VERTS_PER_CUBE * FLOATS_PER_VERT);
+const playerData = new Float32Array(VERTS_PER_CUBE * FLOATS_PER_VERT);
+{
+  const tmp = [], scratchIdx = [];
+  appendCube({ p: [0, 0, 0], R: IDENT, h: PLAYER_HALF, color: [1, 0.45, 0.1], alpha: 1 }, tmp, scratchIdx, 0);
+  playerTemplate.set(tmp);
+  playerData.set(tmp);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, playerIBO);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(scratchIdx), gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, playerVBO);
+  gl.bufferData(gl.ARRAY_BUFFER, playerData.byteLength, gl.DYNAMIC_DRAW);
+}
+
+function loadParts(parts, label) {
+  scene = []; colliders = []; won = false;
+  if (parts.length === 0) { status('No Part or SpawnLocation found under Workspace.'); buildBatches(); return; }
+  for (const r of parts) addPart(r, r.canCollide, false);
+  killY = scene.reduce((m, s) => Math.min(m, s.p[1] - s.h[1]), Infinity) - 80;
+  const base = parts.find(p => p.isSpawn) || parts[0];
+  spawn = [base.p[0], base.p[1] + Math.abs(base.size[1]) / 2 + PLAYER_R + 0.05, base.p[2]];
+  const fin = parts.find(p => p.name === 'Finish');
+  finishC = fin ? fin.p : null;
+  buildBatches();
+  respawn();
+  status(`Loaded ${label}: ${parts.length} parts, ${colliders.length} collidable, ${batches.length} batches.`);
+}
+
+// ---------- safe rbxlx (XML) parsing ----------
+const kids = (el, tag) => [...el.children].filter(c => c.tagName === tag);
+function prop(pe, name) {
+  const w = name.toLowerCase();
+  for (const c of pe.children) if ((c.getAttribute('name') || '').toLowerCase() === w) return c;
+  return null;
+}
+function num(el, tag) {
+  const c = [...el.children].find(x => x.tagName === tag);
+  return c ? parseFloat(c.textContent) : NaN;
+}
+function numProp(pe, name, def) {
+  const el = prop(pe, name), v = el ? parseFloat(el.textContent) : NaN;
+  return Number.isFinite(v) ? v : def;
+}
+function boolProp(pe, name, def) {
+  const el = prop(pe, name);
+  return el ? el.textContent.trim().toLowerCase() === 'true' : def;
+}
+function strProp(pe, name) {
+  const el = prop(pe, name);
+  return el ? el.textContent : '';
+}
+function readColor(pe) {
+  const u = prop(pe, 'Color3uint8');
+  if (u) {
+    const v = parseInt(u.textContent, 10);
+    if (Number.isFinite(v)) return [((v >>> 16) & 255) / 255, ((v >>> 8) & 255) / 255, (v & 255) / 255];
+  }
+  const c = prop(pe, 'Color3') || prop(pe, 'Color');
+  if (c) {
+    const rgb = [num(c, 'R'), num(c, 'G'), num(c, 'B')];
+    if (rgb.every(Number.isFinite)) return rgb.map(v => clamp(v, 0, 1));
+  }
+  return [0.64, 0.64, 0.64];
+}
+
+function readPart(item, cls) {
+  const pe = kids(item, 'Properties')[0];
+  if (!pe) return null;
+  const cf = prop(pe, 'CFrame');
+  if (!cf) return null;
+  const p = ['X', 'Y', 'Z'].map(t => num(cf, t));
+  const R = ['R00', 'R01', 'R02', 'R10', 'R11', 'R12', 'R20', 'R21', 'R22'].map(t => num(cf, t));
+  const sz = prop(pe, 'size');
+  const size = sz ? ['X', 'Y', 'Z'].map(t => num(sz, t)) : [4, 1, 2];
+  if ([...p, ...R, ...size].some(v => !Number.isFinite(v))) return null;
+  if (size.some(s => Math.abs(s) > 20000)) return null;
+  return {
+    name: strProp(pe, 'Name') || cls, cls, p, R,
+    size: size.map(s => Math.max(0.05, Math.abs(s))),
+    canCollide: boolProp(pe, 'CanCollide', true),
+    transparency: clamp(numProp(pe, 'Transparency', 0), 0, 1),
+    color: readColor(pe),
+    isSpawn: cls === 'SpawnLocation',
+  };
+}
+
+function walk(item, out, depth) {
+  if (depth > 200 || out.length >= MAX_PARTS) return;
+  const cls = item.getAttribute('class') || '';
+  if (ALLOWED.has(cls)) {
+    const r = readPart(item, cls);
+    if (r) out.push(r);
+  }
+  for (const child of kids(item, 'Item')) walk(child, out, depth + 1);
+}
+
+function parseRbxlx(text) {
+  if (text.startsWith('<roblox!')) {
+    throw new Error('binary .rbxl is not supported yet. In Studio use File > Save to File As and choose the XML .rbxlx format.');
+  }
+  const doc = new DOMParser().parseFromString(text, 'application/xml');
+  if (doc.getElementsByTagName('parsererror').length) throw new Error('file is not valid XML');
+  const root = doc.documentElement;
+  if (!root || root.tagName !== 'roblox') throw new Error('not a Roblox XML place file');
+  const out = [];
+  for (const top of kids(root, 'Item')) {
+    if (top.getAttribute('class') === 'Workspace') walk(top, out, 0);
+  }
+  return out;
+}
+
+// ---------- sample course ----------
+function sampleCourse() {
+  const parts = [];
+  const mk = (name, cls, p, s, color) => parts.push({
+    name, cls, p, R: IDENT.slice(), size: s, canCollide: true, transparency: 0, color,
+    isSpawn: cls === 'SpawnLocation',
+  });
+  mk('Spawn', 'SpawnLocation', [0, 0.5, 0], [12, 1, 12], [0.2, 0.6, 1]);
+  let seed = 7;
+  const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+  let x = 0, y = 1, z = 0;
+  for (let i = 0; i < 40; i++) {
+    z -= 5 + rnd() * 3;
+    x += (rnd() - 0.5) * 8;
+    y = clamp(y + (rnd() - 0.5) * 4, 1, 30);
+    const s = 5 + rnd() * 3;
+    mk('Obby ' + i, 'Part', [x, y, z], [s, 1, s], [0.4 + 0.5 * rnd(), 0.4, 0.6]);
+  }
+  mk('Finish', 'Part', [x, y + 6, z - 10], [20, 1, 20], [1, 0.85, 0.2]);
+  return parts;
+}
+
+// ---------- stress test ----------
+function addStress(n) {
+  for (let i = 0; i < n; i++) {
+    const s = 1 + Math.random() * 3;
+    addPart({
+      p: [(Math.random() - 0.5) * 400, 5 + Math.random() * 60, (Math.random() - 0.5) * 400],
+      R: IDENT.slice(), size: [s, s, s], transparency: 0,
+      color: [Math.random(), Math.random(), Math.random()], canCollide: false,
+    }, false, true);
+  }
+  buildBatches();
+  status(`Added ${n} render-only parts. Total parts: ${scene.length}, batches: ${batches.length}.`);
+}
+function clearStress() {
+  scene = scene.filter(p => !p.stress);
+  buildBatches();
+  status(`Cleared stress parts. Total parts: ${scene.length}, batches: ${batches.length}.`);
+}
+
+// ---------- physics ----------
+let collisionBestDepth = Infinity, collisionNormalX = 0, collisionNormalY = 0, collisionNormalZ = 0;
+
+function overlapsPlayerBoxOnAxis(nx, ny, nz, c, dx, dy, dz) {
+  const axisLength = Math.hypot(nx, ny, nz);
+  if (axisLength < 1e-8) return true;
+  nx /= axisLength; ny /= axisLength; nz /= axisLength;
+
+  const R = c.R;
+  let playerRadius = 0, colliderRadius = 0;
+  for (let i = 0; i < 3; i++) {
+    const pax = PLAYER_ROT[i], pay = PLAYER_ROT[3 + i], paz = PLAYER_ROT[6 + i];
+    const cax = R[i], cay = R[3 + i], caz = R[6 + i];
+    playerRadius += PLAYER_HALF[i] * Math.abs(pax * nx + pay * ny + paz * nz);
+    colliderRadius += c.h[i] * Math.abs(cax * nx + cay * ny + caz * nz);
+  }
+
+  const distance = dx * nx + dy * ny + dz * nz;
+  const depth = playerRadius + colliderRadius - Math.abs(distance);
+  if (depth <= 0) return false;
+  if (depth < collisionBestDepth) {
+    const sign = distance < 0 ? -1 : 1;
+    collisionBestDepth = depth;
+    collisionNormalX = nx * sign;
+    collisionNormalY = ny * sign;
+    collisionNormalZ = nz * sign;
+  }
+  return true;
+}
+
+function collide() {
+  let ground = false;
+  for (let it = 0; it < 4; it++) {
+    let hit = false;
+    for (const c of colliders) {
+      const d0 = pos[0] - c.p[0], d1 = pos[1] - c.p[1], d2 = pos[2] - c.p[2];
+      const reach = PLAYER_BS + c.bs;
+      if (d0 * d0 + d1 * d1 + d2 * d2 > reach * reach) continue;
+
+      collisionBestDepth = Infinity;
+      if (!overlapsPlayerBoxOnAxis(PLAYER_ROT[0], PLAYER_ROT[3], PLAYER_ROT[6], c, d0, d1, d2) ||
+          !overlapsPlayerBoxOnAxis(PLAYER_ROT[1], PLAYER_ROT[4], PLAYER_ROT[7], c, d0, d1, d2) ||
+          !overlapsPlayerBoxOnAxis(PLAYER_ROT[2], PLAYER_ROT[5], PLAYER_ROT[8], c, d0, d1, d2) ||
+          !overlapsPlayerBoxOnAxis(c.R[0], c.R[3], c.R[6], c, d0, d1, d2) ||
+          !overlapsPlayerBoxOnAxis(c.R[1], c.R[4], c.R[7], c, d0, d1, d2) ||
+          !overlapsPlayerBoxOnAxis(c.R[2], c.R[5], c.R[8], c, d0, d1, d2)) continue;
+
+      let overlaps = true;
+      for (let i = 0; i < 3; i++) {
+        const ax = PLAYER_ROT[i], ay = PLAYER_ROT[3 + i], az = PLAYER_ROT[6 + i];
+        for (let j = 0; j < 3; j++) {
+          const bx = c.R[j], by = c.R[3 + j], bz = c.R[6 + j];
+          if (!overlapsPlayerBoxOnAxis(ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx, c, d0, d1, d2)) {
+            overlaps = false;
+            break;
+          }
+        }
+        if (!overlaps) break;
+      }
+      if (!overlaps) continue;
+
+      const nx = collisionNormalX, ny = collisionNormalY, nz = collisionNormalZ;
+      const push = collisionBestDepth + 1e-5;
+      pos[0] += nx * push; pos[1] += ny * push; pos[2] += nz * push;
+      const vn = vel[0] * nx + vel[1] * ny + vel[2] * nz;
+      if (ny < -0.6 && vn < 0) jumping = false;
+      if (Math.abs(ny) < 0.6 && vn < 0) {
+        const impact = -vn * COLLISION_TILT;
+        playerRollVelocity += nx * impact;
+        playerPitchVelocity -= nz * impact;
+      }
+      if (vn < 0) { vel[0] -= nx * vn; vel[1] -= ny * vn; vel[2] -= nz * vn; }
+      if (ny > 0.6) ground = true;
+      hit = true;
+    }
+    if (!hit) break;
+  }
+  return ground;
+}
+
+function physics(dt) {
+  const wasGrounded = grounded;
+  const sy = Math.sin(yaw), cy = Math.cos(yaw);
+  let mx = joyVec[0], mz = joyVec[1];
+  if (keys.KeyW) mz -= 1;
+  if (keys.KeyS) mz += 1;
+  if (keys.KeyD) mx += 1;
+  if (keys.KeyA) mx -= 1;
+  const ml = Math.hypot(mx, mz);
+  if (ml > 1) { mx /= ml; mz /= ml; }
+
+  const ix = mx * cy + mz * sy;
+  const iz = mz * cy - mx * sy;
+
+  const tx = ix * WALK, tz = iz * WALK;
+  const targetX = tx + (grounded ? 0 : freefallMomentum[0]);
+  const targetZ = tz + (grounded ? 0 : freefallMomentum[1]);
+  const dx = targetX - vel[0], dz = targetZ - vel[2], dl = Math.hypot(dx, dz);
+  const response = grounded ? RUN_RESPONSE : FREEFALL_RESPONSE;
+  const maxAccel = grounded ? RUN_ACCEL : FREEFALL_ACCEL;
+  const correction = Math.min(dl, dl * response * dt, maxAccel * dt);
+  if (dl > 0) { vel[0] += dx / dl * correction; vel[2] += dz / dl * correction; }
+
+  vel[1] -= GRAV * dt;
+  if ((keys.Space || mobileJump) && grounded) { jumping = true; grounded = false; }
+  if (jumping) {
+    const jumpAccel = Math.min(JUMP_ACCEL, Math.max(0, (JUMP - vel[1]) / dt));
+    vel[1] += jumpAccel * dt;
+    if (vel[1] >= JUMP) jumping = false;
+  }
+  updatePlayerRotation(dt);
+  updatePlayerRotationMatrix();
+  pos[0] += vel[0] * dt; pos[1] += vel[1] * dt; pos[2] += vel[2] * dt;
+  grounded = collide();
+  if (grounded) {
+    jumping = false;
+    freefallMomentum[0] = 0; freefallMomentum[1] = 0;
+  } else if (wasGrounded) {
+    freefallMomentum[0] = vel[0] * FREEFALL_MOMENTUM_INFLUENCE;
+    freefallMomentum[1] = vel[2] * FREEFALL_MOMENTUM_INFLUENCE;
+  } else {
+    const decay = Math.max(0, 1 - FREEFALL_VELOCITY_DECAY * dt / (1 / 30));
+    freefallMomentum[0] *= decay; freefallMomentum[1] *= decay;
+  }
+  updateBalance(dt);
+  updatePlayerRotationMatrix();
+
+  if (pos[1] < killY) respawn();
+  checkWin();
+}
+
+function updateBalance(dt) {
+  const pitchAccel = clamp(-BALANCE_P * playerPitch - BALANCE_D * playerPitchVelocity, -BALANCE_MAX_ACCEL, BALANCE_MAX_ACCEL);
+  const rollAccel = clamp(-BALANCE_P * playerRoll - BALANCE_D * playerRollVelocity, -BALANCE_MAX_ACCEL, BALANCE_MAX_ACCEL);
+  playerPitchVelocity += pitchAccel * dt;
+  playerRollVelocity += rollAccel * dt;
+  playerPitch = clamp(playerPitch + playerPitchVelocity * dt, -MAX_BODY_TILT, MAX_BODY_TILT);
+  playerRoll = clamp(playerRoll + playerRollVelocity * dt, -MAX_BODY_TILT, MAX_BODY_TILT);
+  if (Math.abs(playerPitch) === MAX_BODY_TILT) playerPitchVelocity = 0;
+  if (Math.abs(playerRoll) === MAX_BODY_TILT) playerRollVelocity = 0;
+}
+
+function updatePlayerRotation(dt) {
+  const speed = Math.hypot(vel[0], vel[2]);
+  const targetYaw = shiftLock ? yaw : speed > 0.5 ? Math.atan2(-vel[0], -vel[2]) : null;
+  if (targetYaw === null) return;
+  const error = Math.atan2(Math.sin(targetYaw - playerYaw), Math.cos(targetYaw - playerYaw));
+  playerYaw += clamp(error, -PLAYER_TURN_SPEED * dt, PLAYER_TURN_SPEED * dt);
+}
+
+function updatePlayerRotationMatrix() {
+  const cy = Math.cos(playerYaw), sy = Math.sin(playerYaw);
+  const cp = Math.cos(playerPitch), sp = Math.sin(playerPitch);
+  const cr = Math.cos(playerRoll), sr = Math.sin(playerRoll);
+  PLAYER_ROT[0] = cy * cr;
+  PLAYER_ROT[1] = -cy * sr * cp + sy * sp;
+  PLAYER_ROT[2] = cy * sr * sp + sy * cp;
+  PLAYER_ROT[3] = sr;
+  PLAYER_ROT[4] = cr * cp;
+  PLAYER_ROT[5] = -cr * sp;
+  PLAYER_ROT[6] = -sy * cr;
+  PLAYER_ROT[7] = sy * sr * cp + cy * sp;
+  PLAYER_ROT[8] = -sy * sr * sp + cy * cp;
+}
+
+function checkWin() {
+  const near = !!finishC && Math.hypot(pos[0] - finishC[0], pos[1] - finishC[1], pos[2] - finishC[2]) < 10;
+  if (near !== won) { won = near; $('msg').style.display = won ? 'block' : 'none'; }
+}
+
+// ---------- rendering ----------
+const TARGET = [0, 0, 0], EYE = [0, 0, 0];
+let proj = { w: 0, h: 0 };
+
+function render() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.floor(canvas.clientWidth * dpr), h = Math.floor(canvas.clientHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  if (proj.w !== w || proj.h !== h) { setPerspective(PROJ, 70 * Math.PI / 180, w / h, 0.1, 3000); proj = { w, h }; }
+  gl.viewport(0, 0, w, h);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+  const shoulder = shiftLock ? 1.25 : 0;
+  TARGET[0] = pos[0] + Math.cos(yaw) * shoulder;
+  TARGET[1] = pos[1] + 2;
+  TARGET[2] = pos[2] - Math.sin(yaw) * shoulder;
+  const dist = shiftLock ? 14 : 18, cp = Math.cos(pitch), sp = Math.sin(pitch);
+  EYE[0] = TARGET[0] + Math.sin(yaw) * cp * dist;
+  EYE[1] = TARGET[1] + sp * dist;
+  EYE[2] = TARGET[2] + Math.cos(yaw) * cp * dist;
+  setLookAt(VIEW, EYE, TARGET);
+  mulInto(VP, PROJ, VIEW);
+
+  gl.uniformMatrix4fv(loc.vp, false, VP);
+  gl.uniform3f(loc.eye, EYE[0], EYE[1], EYE[2]);
+  gl.uniform1f(loc.mode, faceMode);
+  gl.uniform1f(loc.margin, faceMargin);
+
+  frustumPlanesInto(PLANES, VP);
+  let visible = 0, partsDrawn = 0, partsTotal = 0;
+  for (const b of batches) {
+    partsTotal += b.parts;
+    const cx = (b.min[0] + b.max[0]) / 2, cy = (b.min[1] + b.max[1]) / 2, cz = (b.min[2] + b.max[2]) / 2;
+    const rad = Math.hypot(b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]) / 2;
+    const dEye = Math.hypot(cx - EYE[0], cy - EYE[1], cz - EYE[2]);
+    if (dEye - rad > drawDistance) continue;
+    if (!aabbVisible(PLANES, b.min, b.max)) continue;
+
+    bindVertexBuffer(b.vbo);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, b.ibo);
+    gl.drawElements(gl.TRIANGLES, b.count, gl.UNSIGNED_SHORT, 0);
+    visible++; partsDrawn += b.parts;
+  }
+  stats = { visible, total: batches.length, partsDrawn, partsTotal };
+
+  for (let i = 0; i < VERTS_PER_CUBE; i++) {
+    const o = i * FLOATS_PER_VERT;
+    const x = playerTemplate[o], y = playerTemplate[o + 1], z = playerTemplate[o + 2];
+    playerData[o] = pos[0] + PLAYER_ROT[0] * x + PLAYER_ROT[1] * y + PLAYER_ROT[2] * z;
+    playerData[o + 1] = pos[1] + PLAYER_ROT[3] * x + PLAYER_ROT[4] * y + PLAYER_ROT[5] * z;
+    playerData[o + 2] = pos[2] + PLAYER_ROT[6] * x + PLAYER_ROT[7] * y + PLAYER_ROT[8] * z;
+
+    const nx = playerTemplate[o + 3], ny = playerTemplate[o + 4], nz = playerTemplate[o + 5];
+    playerData[o + 3] = PLAYER_ROT[0] * nx + PLAYER_ROT[1] * ny + PLAYER_ROT[2] * nz;
+    playerData[o + 4] = PLAYER_ROT[3] * nx + PLAYER_ROT[4] * ny + PLAYER_ROT[5] * nz;
+    playerData[o + 5] = PLAYER_ROT[6] * nx + PLAYER_ROT[7] * ny + PLAYER_ROT[8] * nz;
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, playerVBO);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, playerData);
+  bindVertexBuffer(playerVBO);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, playerIBO);
+  gl.drawElements(gl.TRIANGLES, 36, gl.UNSIGNED_SHORT, 0);
+}
+
+// ---------- frame loop, HUD, GPU test ----------
+const frameTimes = [];
+let lastT = performance.now(), acc = 0, gpuTest = null;
+const FACE_LABEL = { [FACE_MODE.off]: 'all 6', [FACE_MODE.exact]: 'exact 3', [FACE_MODE.safe]: 'safe' };
+
+function updateHud() {
+  const recent = frameTimes.slice(-30);
+  const avg = Math.max(1, recent.reduce((a, b) => a + b, 0) / Math.max(1, recent.length));
+  $('hud').textContent = [
+    `FPS      ${(1000 / avg).toFixed(0)}`,
+    `frame    ${avg.toFixed(2)} ms`,
+    `parts    ${scene.length} (collide ${colliders.length})`,
+    `batches  ${stats.visible} visible / ${stats.total} (+1 player)`,
+    `drawn    ${stats.partsDrawn} of ${stats.partsTotal} parts (before face cull)`,
+    `faces    ${FACE_LABEL[faceMode]}${faceMode === FACE_MODE.safe ? ` (margin ${faceMargin})` : ''}`,
+    `pos      ${pos.map(v => v.toFixed(1)).join(', ')}`,
+    `facing   ${playerYaw.toFixed(2)} rad${shiftLock ? ' (shift lock)' : ''}`,
+    `balance  pitch ${playerPitch.toFixed(2)} / roll ${playerRoll.toFixed(2)}`,
+    `grounded ${grounded}`,
+    `GPU      ${gpuName}`,
+  ].join('\n');
+}
+
+function finishGpuTest() {
+  const t = gpuTest.times.slice(1).sort((a, b) => a - b);
+  gpuTest = null;
+  if (t.length < 2) { status('GPU test: not enough frames, try again.'); return; }
+  const avg = t.reduce((s, v) => s + v, 0) / t.length;
+  const worst1 = t[Math.floor(t.length * 0.99)];
+  status(`GPU test (${FACE_LABEL[faceMode]} faces): ${(1000 / avg).toFixed(1)} fps average, worst 1% frame ${worst1.toFixed(1)} ms, ` +
+         `${scene.length} parts, ${stats.partsDrawn} batched parts submitted.`);
+}
+
+function loop(now) {
+  const dt = now - lastT; lastT = now;
+  frameTimes.push(dt); if (frameTimes.length > 120) frameTimes.shift();
+  if (gpuTest) { gpuTest.times.push(dt); if (now - gpuTest.start >= 3000) finishGpuTest(); }
+  acc += Math.min(0.1, dt / 1000);
+  while (acc >= PHYS_DT) { physics(PHYS_DT); acc -= PHYS_DT; }
+  render();
+  updateHud();
+  requestAnimationFrame(loop);
+}
+
+// ---------- input (desktop + mobile multi-touch) ----------
+const btnShiftLock = $('btnShiftLock');
+function setShiftLock(enabled) {
+  shiftLock = enabled;
+  btnShiftLock.textContent = shiftLock ? 'Shift Lock: On' : 'Shift Lock (Shift)';
+  btnShiftLock.setAttribute('aria-pressed', String(shiftLock));
+  btnShiftLock.classList.toggle('active', shiftLock);
+
+  if (!shiftLock) {
+    if (document.pointerLockElement === canvas) document.exitPointerLock();
+    return;
+  }
+  if (typeof canvas.requestPointerLock !== 'function') {
+    status('Shift Lock is on, but pointer lock is unavailable; drag to orbit.');
+    return;
+  }
+  let request;
+  try {
+    request = canvas.requestPointerLock();
+  } catch (error) {
+    status(`Shift Lock is on, but pointer lock failed: ${error.message}`);
+    return;
+  }
+  if (request && typeof request.catch === 'function') {
+    request.catch(error => {
+      if (shiftLock) status(`Shift Lock is on, but pointer lock failed: ${error.message}`);
+    });
+  }
+}
+btnShiftLock.addEventListener('click', () => setShiftLock(!shiftLock));
+document.addEventListener('pointerlockchange', () => {
+  pointerLocked = document.pointerLockElement === canvas;
+});
+document.addEventListener('pointerlockerror', () => {
+  if (shiftLock) status('Shift Lock is on, but pointer lock was denied; drag to orbit.');
+});
+
+let camPointerId = null, lastX = 0, lastY = 0;
+canvas.addEventListener('pointerdown', e => {
+  if (pointerLocked || camPointerId !== null) return;
+  camPointerId = e.pointerId;
+  lastX = e.clientX; lastY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointermove', e => {
+  let dx, dy;
+  if (pointerLocked) {
+    dx = e.movementX; dy = e.movementY;
+  } else {
+    if (e.pointerId !== camPointerId) return;
+    dx = e.clientX - lastX; dy = e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+  }
+  yaw -= dx * 0.006;
+  pitch = clamp(pitch + dy * 0.004, -0.2, 1.2);
+});
+const endCam = e => { if (e.pointerId === camPointerId) camPointerId = null; };
+canvas.addEventListener('pointerup', endCam);
+canvas.addEventListener('pointercancel', endCam);
+
+// Virtual joystick
+const joystick = $('joystick'), knob = $('stickKnob');
+let joyPointerId = null, joyCenter = [0, 0];
+const MAX_R = 45;
+
+function updateStick(clientX, clientY) {
+  let dx = clientX - joyCenter[0], dy = clientY - joyCenter[1];
+  const d = Math.hypot(dx, dy);
+  if (d > MAX_R) { dx = (dx / d) * MAX_R; dy = (dy / d) * MAX_R; }
+  knob.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
+  joyVec[0] = dx / MAX_R;
+  joyVec[1] = dy / MAX_R;
+}
+joystick.addEventListener('pointerdown', e => {
+  if (joyPointerId !== null) return;
+  joyPointerId = e.pointerId;
+  const r = joystick.getBoundingClientRect();
+  joyCenter = [r.left + r.width / 2, r.top + r.height / 2];
+  joystick.setPointerCapture(e.pointerId);
+  updateStick(e.clientX, e.clientY);
+});
+joystick.addEventListener('pointermove', e => {
+  if (e.pointerId === joyPointerId) updateStick(e.clientX, e.clientY);
+});
+const endStick = e => {
+  if (e.pointerId !== joyPointerId) return;
+  joyPointerId = null;
+  joyVec[0] = 0; joyVec[1] = 0;
+  knob.style.transform = 'translate(-50%, -50%)';
+};
+joystick.addEventListener('pointerup', endStick);
+joystick.addEventListener('pointercancel', endStick);
+
+// Jump button
+const btnJump = $('btnJump');
+btnJump.addEventListener('pointerdown', e => { e.preventDefault(); mobileJump = true; btnJump.setPointerCapture(e.pointerId); });
+const endJump = () => { mobileJump = false; };
+btnJump.addEventListener('pointerup', endJump);
+btnJump.addEventListener('pointercancel', endJump);
+
+// Collapsible UI (auto-collapse on small screens)
+const uiBody = $('uiBody'), btnToggleUi = $('btnToggleUi');
+function setUiCollapsed(collapsed) {
+  uiBody.classList.toggle('collapsed', collapsed);
+  btnToggleUi.textContent = collapsed ? 'Menu' : 'Hide';
+}
+btnToggleUi.addEventListener('click', () => setUiCollapsed(!uiBody.classList.contains('collapsed')));
+if (window.innerWidth <= 820) setUiCollapsed(true);
+
+// Keyboard
+addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if ((e.code === 'ShiftLeft' || e.code === 'ShiftRight') && !e.repeat) {
+    setShiftLock(!shiftLock);
+    e.preventDefault();
+  }
+  if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space'].includes(e.code)) { keys[e.code] = true; e.preventDefault(); }
+  if (e.code === 'KeyR') respawn();
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+
+$('dd').addEventListener('input', () => {
+  drawDistance = parseFloat($('dd').value);
+  $('ddLbl').textContent = drawDistance;
+});
+$('faces').addEventListener('change', () => {
+  faceMode = FACE_MODE[$('faces').value] ?? FACE_MODE.exact;
+});
+$('margin').addEventListener('input', () => {
+  faceMargin = Math.max(0, parseFloat($('margin').value) || 0);
+});
+$('file').addEventListener('change', async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  if (f.size > MAX_FILE) { status('File is over 50 MB and was not loaded.'); return; }
+  status(`Reading ${f.name}…`);
+  try {
+    const text = await f.text();
+    loadParts(parseRbxlx(text), f.name);
+  } catch (err) {
+    status('Parse failed: ' + err.message);
+  }
+});
+$('btnSample').addEventListener('click', () => loadParts(sampleCourse(), 'sample course'));
+$('btnReset').addEventListener('click', respawn);
+$('btnStress').addEventListener('click', () => addStress(2000));
+$('btnClearStress').addEventListener('click', clearStress);
+$('btnGpu').addEventListener('click', () => {
+  gpuTest = { start: performance.now(), times: [] };
+  status('GPU test running for 3 seconds…');
+});
+
+// ---------- start ----------
+loadParts(sampleCourse(), 'sample course');
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
