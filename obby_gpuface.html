@@ -83,6 +83,12 @@
         <option value="off">Off: all 6 faces</option>
       </select>
     </label>
+    <label>Renderer
+      <select id="renderer">
+        <option value="float">Float32 vertices</option>
+        <option value="integer">Packed integer vertices</option>
+      </select>
+    </label>
     <label>Safe margin (studs)
       <input type="number" id="margin" value="1" min="0" step="0.25">
     </label>
@@ -124,6 +130,8 @@ const FLOATS_PER_VERT = 10;                                // pos(3) normal(3) c
 const STRIDE = FLOATS_PER_VERT * 4;                        // bytes
 const CELL = 64;                                           // spatial cell size in studs (XZ grid)
 const FACE_MODE = { off: 0, exact: 1, safe: 2 };
+const RENDERER = { float: 0, integer: 1 };
+const PACKED_VERTEX_BYTES = 14; // pad int16 position, int8 normal, and uint8 color to even stride
 
 // ---------- helpers ----------
 const $ = id => document.getElementById(id);
@@ -156,16 +164,20 @@ gl.attachShader(prog, compile(gl.VERTEX_SHADER, `
   uniform vec3 uEye;
   uniform float uMode;     // 0 off, 1 exact, 2 safe
   uniform float uMargin;
+  uniform float uPacked;
+  uniform vec3 uPackedOrigin;
+  uniform vec3 uPackedScale;
   varying vec3 vN;
   varying vec4 vCol;
   void main() {
-    float sd = dot(aNormal, uEye - aPos);
+    vec3 position = mix(aPos, uPackedOrigin + aPos * uPackedScale, uPacked);
+    float sd = dot(aNormal, uEye - position);
     float threshold = uMode > 1.5 ? -uMargin : 0.0;
     bool hidden = uMode > 0.5 && sd < threshold;
     if (hidden) {
       gl_Position = vec4(0.0, 0.0, -2.0, 1.0);   // z/w < -1: clipped, no fragments
     } else {
-      gl_Position = uVP * vec4(aPos, 1.0);
+      gl_Position = uVP * vec4(position, 1.0);
     }
     vN = aNormal;
     vCol = aColor;
@@ -191,6 +203,9 @@ const loc = {
   eye: gl.getUniformLocation(prog, 'uEye'),
   mode: gl.getUniformLocation(prog, 'uMode'),
   margin: gl.getUniformLocation(prog, 'uMargin'),
+  packed: gl.getUniformLocation(prog, 'uPacked'),
+  packedOrigin: gl.getUniformLocation(prog, 'uPackedOrigin'),
+  packedScale: gl.getUniformLocation(prog, 'uPackedScale'),
   light: gl.getUniformLocation(prog, 'uLight'),
 };
 gl.uniform3f(loc.light, 0.4, 1.0, 0.3);
@@ -208,6 +223,29 @@ function bindVertexBuffer(vbo) {
   gl.vertexAttribPointer(loc.pos, 3, gl.FLOAT, false, STRIDE, 0);
   gl.vertexAttribPointer(loc.nrm, 3, gl.FLOAT, false, STRIDE, 12);
   gl.vertexAttribPointer(loc.col, 4, gl.FLOAT, false, STRIDE, 24);
+}
+
+function bindPackedVertexBuffer(vbo) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.vertexAttribPointer(loc.pos, 3, gl.SHORT, true, PACKED_VERTEX_BYTES, 0);
+  gl.vertexAttribPointer(loc.nrm, 3, gl.BYTE, true, PACKED_VERTEX_BYTES, 6);
+  gl.vertexAttribPointer(loc.col, 4, gl.UNSIGNED_BYTE, true, PACKED_VERTEX_BYTES, 9);
+}
+
+function packVertices(verts, origin, scale) {
+  const buffer = new ArrayBuffer(verts.length / FLOATS_PER_VERT * PACKED_VERTEX_BYTES);
+  const view = new DataView(buffer);
+  for (let i = 0, o = 0; i < verts.length; i += FLOATS_PER_VERT, o += PACKED_VERTEX_BYTES) {
+    for (let axis = 0; axis < 3; axis++) {
+      const normalized = clamp((verts[i + axis] - origin[axis]) / scale[axis], -1, 1);
+      view.setInt16(o + axis * 2, Math.round(normalized * 32767), true);
+      view.setInt8(o + 6 + axis, Math.round(clamp(verts[i + 3 + axis], -1, 1) * 127));
+    }
+    for (let channel = 0; channel < 4; channel++) {
+      view.setUint8(o + 9 + channel, Math.round(clamp(verts[i + 6 + channel], 0, 1) * 255));
+    }
+  }
+  return buffer;
 }
 
 // ---------- matrices ----------
@@ -275,6 +313,7 @@ const PLAYER_ROT = new Float32Array(9);
 let yaw = 0, pitch = 0.35, shiftLock = false, pointerLocked = false;
 let drawDistance = 800;
 let faceMode = FACE_MODE.exact, faceMargin = 1.0;
+let rendererMode = RENDERER.float;
 const keys = {};
 let joyVec = [0, 0];      // mobile thumbstick vector (-1..1 for x, y)
 let mobileJump = false;   // mobile jump button state
@@ -328,7 +367,7 @@ function appendCube(pt, verts, idx, base) {
 }
 
 function buildBatches() {
-  for (const b of batches) { gl.deleteBuffer(b.vbo); gl.deleteBuffer(b.ibo); }
+  for (const b of batches) { gl.deleteBuffer(b.vbo); gl.deleteBuffer(b.ivbo); gl.deleteBuffer(b.ibo); }
   batches = [];
 
   const cells = new Map();
@@ -344,13 +383,20 @@ function buildBatches() {
     let mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
     const flush = () => {
       if (vc === 0) return;
+      const origin = mn.map((v, i) => (v + mx[i]) / 2);
+      const scale = mn.map((v, i) => Math.max((mx[i] - v) / 2, 0.0001));
       const vbo = gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
       gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+      const ivbo = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, ivbo);
+      gl.bufferData(gl.ARRAY_BUFFER, packVertices(verts, origin, scale), gl.STATIC_DRAW);
       const ibo = gl.createBuffer();
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
-      batches.push({ vbo, ibo, count: idx.length, parts: n, min: mn, max: mx });
+      const center = mn.map((v, i) => (v + mx[i]) / 2);
+      const radius = Math.hypot(mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]) / 2;
+      batches.push({ vbo, ivbo, ibo, count: idx.length, parts: n, min: mn, max: mx, origin, scale, center, radius });
       verts = []; idx = []; vc = 0; n = 0;
       mn = [Infinity, Infinity, Infinity]; mx = [-Infinity, -Infinity, -Infinity];
     };
@@ -368,6 +414,7 @@ function buildBatches() {
 }
 
 const playerVBO = gl.createBuffer();
+const playerIVBO = gl.createBuffer();
 const playerIBO = gl.createBuffer();
 const playerTemplate = new Float32Array(VERTS_PER_CUBE * FLOATS_PER_VERT);
 const playerData = new Float32Array(VERTS_PER_CUBE * FLOATS_PER_VERT);
@@ -380,6 +427,8 @@ const playerData = new Float32Array(VERTS_PER_CUBE * FLOATS_PER_VERT);
   gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(scratchIdx), gl.STATIC_DRAW);
   gl.bindBuffer(gl.ARRAY_BUFFER, playerVBO);
   gl.bufferData(gl.ARRAY_BUFFER, playerData.byteLength, gl.DYNAMIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, playerIVBO);
+  gl.bufferData(gl.ARRAY_BUFFER, packVertices(tmp, [0, 0, 0], [PLAYER_R, PLAYER_R, PLAYER_R]), gl.STATIC_DRAW);
 }
 
 function loadParts(parts, label) {
@@ -717,18 +766,23 @@ function render() {
   gl.uniform3f(loc.eye, EYE[0], EYE[1], EYE[2]);
   gl.uniform1f(loc.mode, faceMode);
   gl.uniform1f(loc.margin, faceMargin);
+  gl.uniform1f(loc.packed, rendererMode === RENDERER.integer ? 1 : 0);
 
   frustumPlanesInto(PLANES, VP);
   let visible = 0, partsDrawn = 0, partsTotal = 0;
   for (const b of batches) {
     partsTotal += b.parts;
-    const cx = (b.min[0] + b.max[0]) / 2, cy = (b.min[1] + b.max[1]) / 2, cz = (b.min[2] + b.max[2]) / 2;
-    const rad = Math.hypot(b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]) / 2;
-    const dEye = Math.hypot(cx - EYE[0], cy - EYE[1], cz - EYE[2]);
-    if (dEye - rad > drawDistance) continue;
+    const dEye = Math.hypot(b.center[0] - EYE[0], b.center[1] - EYE[1], b.center[2] - EYE[2]);
+    if (dEye - b.radius > drawDistance) continue;
     if (!aabbVisible(PLANES, b.min, b.max)) continue;
 
-    bindVertexBuffer(b.vbo);
+    if (rendererMode === RENDERER.integer) {
+      gl.uniform3fv(loc.packedOrigin, b.origin);
+      gl.uniform3fv(loc.packedScale, b.scale);
+      bindPackedVertexBuffer(b.ivbo);
+    } else {
+      bindVertexBuffer(b.vbo);
+    }
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, b.ibo);
     gl.drawElements(gl.TRIANGLES, b.count, gl.UNSIGNED_SHORT, 0);
     visible++; partsDrawn += b.parts;
@@ -747,9 +801,15 @@ function render() {
     playerData[o + 4] = PLAYER_ROT[3] * nx + PLAYER_ROT[4] * ny + PLAYER_ROT[5] * nz;
     playerData[o + 5] = PLAYER_ROT[6] * nx + PLAYER_ROT[7] * ny + PLAYER_ROT[8] * nz;
   }
-  gl.bindBuffer(gl.ARRAY_BUFFER, playerVBO);
-  gl.bufferSubData(gl.ARRAY_BUFFER, 0, playerData);
-  bindVertexBuffer(playerVBO);
+  if (rendererMode === RENDERER.integer) {
+    gl.uniform3fv(loc.packedOrigin, pos);
+    gl.uniform3f(loc.packedScale, PLAYER_R, PLAYER_R, PLAYER_R);
+    bindPackedVertexBuffer(playerIVBO);
+  } else {
+    gl.bindBuffer(gl.ARRAY_BUFFER, playerVBO);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, playerData);
+    bindVertexBuffer(playerVBO);
+  }
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, playerIBO);
   gl.drawElements(gl.TRIANGLES, 36, gl.UNSIGNED_SHORT, 0);
 }
@@ -769,6 +829,7 @@ function updateHud() {
     `batches  ${stats.visible} visible / ${stats.total} (+1 player)`,
     `drawn    ${stats.partsDrawn} of ${stats.partsTotal} parts (before face cull)`,
     `faces    ${FACE_LABEL[faceMode]}${faceMode === FACE_MODE.safe ? ` (margin ${faceMargin})` : ''}`,
+    `renderer ${rendererMode === RENDERER.integer ? 'packed integers' : 'Float32'}`,
     `pos      ${pos.map(v => v.toFixed(1)).join(', ')}`,
     `facing   ${playerYaw.toFixed(2)} rad${shiftLock ? ' (shift lock)' : ''}`,
     `balance  pitch ${playerPitch.toFixed(2)} / roll ${playerRoll.toFixed(2)}`,
@@ -925,6 +986,12 @@ $('dd').addEventListener('input', () => {
 });
 $('faces').addEventListener('change', () => {
   faceMode = FACE_MODE[$('faces').value] ?? FACE_MODE.exact;
+});
+$('renderer').addEventListener('change', () => {
+  rendererMode = RENDERER[$('renderer').value] ?? RENDERER.float;
+  status(rendererMode === RENDERER.integer
+    ? 'Packed integer renderer: positions use int16, normals int8, and colors uint8 vertex data.'
+    : 'Float32 renderer selected.');
 });
 $('margin').addEventListener('input', () => {
   faceMargin = Math.max(0, parseFloat($('margin').value) || 0);
