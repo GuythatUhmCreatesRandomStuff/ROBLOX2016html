@@ -16,6 +16,7 @@
   #uiHeader { display: flex; justify-content: space-between; align-items: center; gap: 10px; cursor: pointer; }
   #uiBody.collapsed { display: none; }
   #ui button { font: inherit; margin: 3px 4px 3px 0; padding: 4px 9px; border-radius: 5px; border: 0; background: #2563eb; color: #fff; cursor: pointer; }
+  #ui button.active { background: #15803d; }
   #ui input[type=file] { margin: 4px 0; max-width: 100%; }
   #ui label { display: block; margin-top: 6px; font-size: 12px; }
   #ui input[type=range], #ui select, #ui input[type=number] { width: 100%; font: inherit; }
@@ -70,6 +71,7 @@
     <div>
       <button id="btnSample">Sample course</button>
       <button id="btnReset">Respawn (R)</button>
+      <button id="btnShiftLock" type="button" aria-pressed="false">Shift Lock (Shift)</button>
       <button id="btnStress">+2000 parts</button>
       <button id="btnClearStress">Clear stress</button>
       <button id="btnGpu">GPU test (3 s)</button>
@@ -93,7 +95,7 @@
 
 <div class="panel" id="hud"></div>
 <div id="msg">You made it!</div>
-<div class="panel" id="help">WASD move · Space jump · drag to orbit · R respawn</div>
+<div class="panel" id="help">WASD move · Space jump · drag to orbit · Shift shift-lock · R respawn</div>
 
 <div id="mobileControls">
   <div id="joystick"><div id="stickKnob"></div></div>
@@ -104,7 +106,14 @@
 'use strict';
 
 // ---------- constants and limits ----------
-const PLAYER_R = 1.5, WALK = 16, GRAV = 196.2, JUMP = 50, PHYS_DT = 1 / 120;
+const PLAYER_R = 1.5, WALK = 16, GRAV = 196.2, JUMP = 50, JUMP_ACCEL = 900, PHYS_DT = 1 / 120;
+const PLAYER_HALF = [PLAYER_R * 0.75, PLAYER_R, PLAYER_R * 1.2];
+const PLAYER_BS = Math.hypot(...PLAYER_HALF);
+const RUN_RESPONSE = 12, RUN_ACCEL = 90;
+const FREEFALL_RESPONSE = 12, FREEFALL_ACCEL = 25;
+const FREEFALL_MOMENTUM_INFLUENCE = 0.95, FREEFALL_VELOCITY_DECAY = 0.05;
+const BALANCE_P = 2250, BALANCE_D = 50, BALANCE_MAX_ACCEL = 4000, MAX_BODY_TILT = 0.35;
+const PLAYER_TURN_SPEED = 8, COLLISION_TILT = 0.015;
 const MAX_FILE = 50 * 1024 * 1024;   // refuse files over 50 MB
 const MAX_PARTS = 20000;             // stop parsing after this many parts
 const ALLOWED = new Set(['Part', 'SpawnLocation']);   // regular parts only
@@ -258,8 +267,12 @@ let scene = [];
 let colliders = [];
 let batches = [];
 let spawn = [0, 5, 0], killY = -100, finishC = null, won = false;
-let pos = [0, 5, 0], vel = [0, 0, 0], grounded = false;
-let yaw = 0, pitch = 0.35;
+let pos = [0, 5, 0], vel = [0, 0, 0], grounded = false, jumping = false;
+const freefallMomentum = [0, 0];
+let playerYaw = 0, playerPitch = 0, playerRoll = 0;
+let playerPitchVelocity = 0, playerRollVelocity = 0;
+const PLAYER_ROT = new Float32Array(9);
+let yaw = 0, pitch = 0.35, shiftLock = false, pointerLocked = false;
 let drawDistance = 800;
 let faceMode = FACE_MODE.exact, faceMargin = 1.0;
 const keys = {};
@@ -279,7 +292,11 @@ function addPart(rec, collide, stress = false) {
 }
 
 function respawn() {
-  pos = spawn.slice(); vel = [0, 0, 0]; grounded = false;
+  pos = spawn.slice(); vel = [0, 0, 0]; grounded = false; jumping = false;
+  freefallMomentum[0] = 0; freefallMomentum[1] = 0;
+  playerYaw = yaw; playerPitch = 0; playerRoll = 0;
+  playerPitchVelocity = 0; playerRollVelocity = 0;
+  updatePlayerRotationMatrix();
 }
 
 // ---------- batching by cell ----------
@@ -356,7 +373,7 @@ const playerTemplate = new Float32Array(VERTS_PER_CUBE * FLOATS_PER_VERT);
 const playerData = new Float32Array(VERTS_PER_CUBE * FLOATS_PER_VERT);
 {
   const tmp = [], scratchIdx = [];
-  appendCube({ p: [0, 0, 0], R: IDENT, h: [PLAYER_R, PLAYER_R, PLAYER_R], color: [1, 0.45, 0.1], alpha: 1 }, tmp, scratchIdx, 0);
+  appendCube({ p: [0, 0, 0], R: IDENT, h: PLAYER_HALF, color: [1, 0.45, 0.1], alpha: 1 }, tmp, scratchIdx, 0);
   playerTemplate.set(tmp);
   playerData.set(tmp);
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, playerIBO);
@@ -504,48 +521,78 @@ function clearStress() {
 }
 
 // ---------- physics ----------
-const L = [0, 0, 0], DF = [0, 0, 0], NL = [0, 0, 0], WN = [0, 0, 0];
+let collisionBestDepth = Infinity, collisionNormalX = 0, collisionNormalY = 0, collisionNormalZ = 0;
+
+function overlapsPlayerBoxOnAxis(nx, ny, nz, c, dx, dy, dz) {
+  const axisLength = Math.hypot(nx, ny, nz);
+  if (axisLength < 1e-8) return true;
+  nx /= axisLength; ny /= axisLength; nz /= axisLength;
+
+  const R = c.R;
+  let playerRadius = 0, colliderRadius = 0;
+  for (let i = 0; i < 3; i++) {
+    const pax = PLAYER_ROT[i], pay = PLAYER_ROT[3 + i], paz = PLAYER_ROT[6 + i];
+    const cax = R[i], cay = R[3 + i], caz = R[6 + i];
+    playerRadius += PLAYER_HALF[i] * Math.abs(pax * nx + pay * ny + paz * nz);
+    colliderRadius += c.h[i] * Math.abs(cax * nx + cay * ny + caz * nz);
+  }
+
+  const distance = dx * nx + dy * ny + dz * nz;
+  const depth = playerRadius + colliderRadius - Math.abs(distance);
+  if (depth <= 0) return false;
+  if (depth < collisionBestDepth) {
+    const sign = distance < 0 ? -1 : 1;
+    collisionBestDepth = depth;
+    collisionNormalX = nx * sign;
+    collisionNormalY = ny * sign;
+    collisionNormalZ = nz * sign;
+  }
+  return true;
+}
 
 function collide() {
-let ground = false;
+  let ground = false;
   for (let it = 0; it < 4; it++) {
     let hit = false;
     for (const c of colliders) {
       const d0 = pos[0] - c.p[0], d1 = pos[1] - c.p[1], d2 = pos[2] - c.p[2];
-      const reach = PLAYER_R + c.bs;
+      const reach = PLAYER_BS + c.bs;
       if (d0 * d0 + d1 * d1 + d2 * d2 > reach * reach) continue;
 
-      const R = c.R, h = c.h;
-      L[0] = R[0] * d0 + R[3] * d1 + R[6] * d2;
-      L[1] = R[1] * d0 + R[4] * d1 + R[7] * d2;
-      L[2] = R[2] * d0 + R[5] * d1 + R[8] * d2;
-      DF[0] = L[0] - clamp(L[0], -h[0], h[0]);
-      DF[1] = L[1] - clamp(L[1], -h[1], h[1]);
-      DF[2] = L[2] - clamp(L[2], -h[2], h[2]);
-      const d2s = DF[0] * DF[0] + DF[1] * DF[1] + DF[2] * DF[2];
+      collisionBestDepth = Infinity;
+      if (!overlapsPlayerBoxOnAxis(PLAYER_ROT[0], PLAYER_ROT[3], PLAYER_ROT[6], c, d0, d1, d2) ||
+          !overlapsPlayerBoxOnAxis(PLAYER_ROT[1], PLAYER_ROT[4], PLAYER_ROT[7], c, d0, d1, d2) ||
+          !overlapsPlayerBoxOnAxis(PLAYER_ROT[2], PLAYER_ROT[5], PLAYER_ROT[8], c, d0, d1, d2) ||
+          !overlapsPlayerBoxOnAxis(c.R[0], c.R[3], c.R[6], c, d0, d1, d2) ||
+          !overlapsPlayerBoxOnAxis(c.R[1], c.R[4], c.R[7], c, d0, d1, d2) ||
+          !overlapsPlayerBoxOnAxis(c.R[2], c.R[5], c.R[8], c, d0, d1, d2)) continue;
 
-      let push;
-      if (d2s > 1e-10) {
-        const dist = Math.sqrt(d2s);
-        if (dist >= PLAYER_R) continue;
-        NL[0] = DF[0] / dist; NL[1] = DF[1] / dist; NL[2] = DF[2] / dist;
-        push = PLAYER_R - dist;
-      } else {
-        let best = Infinity, ax = 0, sg = 1;
-        for (let i = 0; i < 3; i++) {
-          const depth = h[i] - Math.abs(L[i]);
-          if (depth < best) { best = depth; ax = i; sg = L[i] >= 0 ? 1 : -1; }
+      let overlaps = true;
+      for (let i = 0; i < 3; i++) {
+        const ax = PLAYER_ROT[i], ay = PLAYER_ROT[3 + i], az = PLAYER_ROT[6 + i];
+        for (let j = 0; j < 3; j++) {
+          const bx = c.R[j], by = c.R[3 + j], bz = c.R[6 + j];
+          if (!overlapsPlayerBoxOnAxis(ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx, c, d0, d1, d2)) {
+            overlaps = false;
+            break;
+          }
         }
-        NL[0] = 0; NL[1] = 0; NL[2] = 0; NL[ax] = sg; push = best + PLAYER_R;
+        if (!overlaps) break;
       }
+      if (!overlaps) continue;
 
-      WN[0] = R[0] * NL[0] + R[1] * NL[1] + R[2] * NL[2];
-      WN[1] = R[3] * NL[0] + R[4] * NL[1] + R[5] * NL[2];
-      WN[2] = R[6] * NL[0] + R[7] * NL[1] + R[8] * NL[2];
-      pos[0] += WN[0] * push; pos[1] += WN[1] * push; pos[2] += WN[2] * push;
-      const vn = vel[0] * WN[0] + vel[1] * WN[1] + vel[2] * WN[2];
-      if (vn < 0) { vel[0] -= WN[0] * vn; vel[1] -= WN[1] * vn; vel[2] -= WN[2] * vn; }
-      if (WN[1] > 0.6) ground = true;
+      const nx = collisionNormalX, ny = collisionNormalY, nz = collisionNormalZ;
+      const push = collisionBestDepth + 1e-5;
+      pos[0] += nx * push; pos[1] += ny * push; pos[2] += nz * push;
+      const vn = vel[0] * nx + vel[1] * ny + vel[2] * nz;
+      if (ny < -0.6 && vn < 0) jumping = false;
+      if (Math.abs(ny) < 0.6 && vn < 0) {
+        const impact = -vn * COLLISION_TILT;
+        playerRollVelocity += nx * impact;
+        playerPitchVelocity -= nz * impact;
+      }
+      if (vn < 0) { vel[0] -= nx * vn; vel[1] -= ny * vn; vel[2] -= nz * vn; }
+      if (ny > 0.6) ground = true;
       hit = true;
     }
     if (!hit) break;
@@ -554,6 +601,7 @@ let ground = false;
 }
 
 function physics(dt) {
+  const wasGrounded = grounded;
   const sy = Math.sin(yaw), cy = Math.cos(yaw);
   let mx = joyVec[0], mz = joyVec[1];
   if (keys.KeyW) mz -= 1;
@@ -567,18 +615,74 @@ function physics(dt) {
   const iz = mz * cy - mx * sy;
 
   const tx = ix * WALK, tz = iz * WALK;
-  const dx = tx - vel[0], dz = tz - vel[2], dl = Math.hypot(dx, dz);
-  const maxd = (grounded ? 90 : 25) * dt;
-  if (dl > maxd) { vel[0] += dx / dl * maxd; vel[2] += dz / dl * maxd; }
-  else { vel[0] = tx; vel[2] = tz; }
+  const targetX = tx + (grounded ? 0 : freefallMomentum[0]);
+  const targetZ = tz + (grounded ? 0 : freefallMomentum[1]);
+  const dx = targetX - vel[0], dz = targetZ - vel[2], dl = Math.hypot(dx, dz);
+  const response = grounded ? RUN_RESPONSE : FREEFALL_RESPONSE;
+  const maxAccel = grounded ? RUN_ACCEL : FREEFALL_ACCEL;
+  const correction = Math.min(dl, dl * response * dt, maxAccel * dt);
+  if (dl > 0) { vel[0] += dx / dl * correction; vel[2] += dz / dl * correction; }
 
-  if ((keys.Space || mobileJump) && grounded) { vel[1] = JUMP; grounded = false; }
   vel[1] -= GRAV * dt;
+  if ((keys.Space || mobileJump) && grounded) { jumping = true; grounded = false; }
+  if (jumping) {
+    const jumpAccel = Math.min(JUMP_ACCEL, Math.max(0, (JUMP - vel[1]) / dt));
+    vel[1] += jumpAccel * dt;
+    if (vel[1] >= JUMP) jumping = false;
+  }
+  updatePlayerRotation(dt);
+  updatePlayerRotationMatrix();
   pos[0] += vel[0] * dt; pos[1] += vel[1] * dt; pos[2] += vel[2] * dt;
   grounded = collide();
+  if (grounded) {
+    jumping = false;
+    freefallMomentum[0] = 0; freefallMomentum[1] = 0;
+  } else if (wasGrounded) {
+    freefallMomentum[0] = vel[0] * FREEFALL_MOMENTUM_INFLUENCE;
+    freefallMomentum[1] = vel[2] * FREEFALL_MOMENTUM_INFLUENCE;
+  } else {
+    const decay = Math.max(0, 1 - FREEFALL_VELOCITY_DECAY * dt / (1 / 30));
+    freefallMomentum[0] *= decay; freefallMomentum[1] *= decay;
+  }
+  updateBalance(dt);
+  updatePlayerRotationMatrix();
 
   if (pos[1] < killY) respawn();
   checkWin();
+}
+
+function updateBalance(dt) {
+  const pitchAccel = clamp(-BALANCE_P * playerPitch - BALANCE_D * playerPitchVelocity, -BALANCE_MAX_ACCEL, BALANCE_MAX_ACCEL);
+  const rollAccel = clamp(-BALANCE_P * playerRoll - BALANCE_D * playerRollVelocity, -BALANCE_MAX_ACCEL, BALANCE_MAX_ACCEL);
+  playerPitchVelocity += pitchAccel * dt;
+  playerRollVelocity += rollAccel * dt;
+  playerPitch = clamp(playerPitch + playerPitchVelocity * dt, -MAX_BODY_TILT, MAX_BODY_TILT);
+  playerRoll = clamp(playerRoll + playerRollVelocity * dt, -MAX_BODY_TILT, MAX_BODY_TILT);
+  if (Math.abs(playerPitch) === MAX_BODY_TILT) playerPitchVelocity = 0;
+  if (Math.abs(playerRoll) === MAX_BODY_TILT) playerRollVelocity = 0;
+}
+
+function updatePlayerRotation(dt) {
+  const speed = Math.hypot(vel[0], vel[2]);
+  const targetYaw = shiftLock ? yaw : speed > 0.5 ? Math.atan2(-vel[0], -vel[2]) : null;
+  if (targetYaw === null) return;
+  const error = Math.atan2(Math.sin(targetYaw - playerYaw), Math.cos(targetYaw - playerYaw));
+  playerYaw += clamp(error, -PLAYER_TURN_SPEED * dt, PLAYER_TURN_SPEED * dt);
+}
+
+function updatePlayerRotationMatrix() {
+  const cy = Math.cos(playerYaw), sy = Math.sin(playerYaw);
+  const cp = Math.cos(playerPitch), sp = Math.sin(playerPitch);
+  const cr = Math.cos(playerRoll), sr = Math.sin(playerRoll);
+  PLAYER_ROT[0] = cy * cr;
+  PLAYER_ROT[1] = -cy * sr * cp + sy * sp;
+  PLAYER_ROT[2] = cy * sr * sp + sy * cp;
+  PLAYER_ROT[3] = sr;
+  PLAYER_ROT[4] = cr * cp;
+  PLAYER_ROT[5] = -cr * sp;
+  PLAYER_ROT[6] = -sy * cr;
+  PLAYER_ROT[7] = sy * sr * cp + cy * sp;
+  PLAYER_ROT[8] = -sy * sr * sp + cy * cp;
 }
 
 function checkWin() {
@@ -598,8 +702,11 @@ function render() {
   gl.viewport(0, 0, w, h);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-  TARGET[0] = pos[0]; TARGET[1] = pos[1] + 2; TARGET[2] = pos[2];
-  const dist = 18, cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const shoulder = shiftLock ? 1.25 : 0;
+  TARGET[0] = pos[0] + Math.cos(yaw) * shoulder;
+  TARGET[1] = pos[1] + 2;
+  TARGET[2] = pos[2] - Math.sin(yaw) * shoulder;
+  const dist = shiftLock ? 14 : 18, cp = Math.cos(pitch), sp = Math.sin(pitch);
   EYE[0] = TARGET[0] + Math.sin(yaw) * cp * dist;
   EYE[1] = TARGET[1] + sp * dist;
   EYE[2] = TARGET[2] + Math.cos(yaw) * cp * dist;
@@ -630,9 +737,15 @@ function render() {
 
   for (let i = 0; i < VERTS_PER_CUBE; i++) {
     const o = i * FLOATS_PER_VERT;
-    playerData[o] = playerTemplate[o] + pos[0];
-    playerData[o + 1] = playerTemplate[o + 1] + pos[1];
-    playerData[o + 2] = playerTemplate[o + 2] + pos[2];
+    const x = playerTemplate[o], y = playerTemplate[o + 1], z = playerTemplate[o + 2];
+    playerData[o] = pos[0] + PLAYER_ROT[0] * x + PLAYER_ROT[1] * y + PLAYER_ROT[2] * z;
+    playerData[o + 1] = pos[1] + PLAYER_ROT[3] * x + PLAYER_ROT[4] * y + PLAYER_ROT[5] * z;
+    playerData[o + 2] = pos[2] + PLAYER_ROT[6] * x + PLAYER_ROT[7] * y + PLAYER_ROT[8] * z;
+
+    const nx = playerTemplate[o + 3], ny = playerTemplate[o + 4], nz = playerTemplate[o + 5];
+    playerData[o + 3] = PLAYER_ROT[0] * nx + PLAYER_ROT[1] * ny + PLAYER_ROT[2] * nz;
+    playerData[o + 4] = PLAYER_ROT[3] * nx + PLAYER_ROT[4] * ny + PLAYER_ROT[5] * nz;
+    playerData[o + 5] = PLAYER_ROT[6] * nx + PLAYER_ROT[7] * ny + PLAYER_ROT[8] * nz;
   }
   gl.bindBuffer(gl.ARRAY_BUFFER, playerVBO);
   gl.bufferSubData(gl.ARRAY_BUFFER, 0, playerData);
@@ -657,6 +770,8 @@ function updateHud() {
     `drawn    ${stats.partsDrawn} of ${stats.partsTotal} parts (before face cull)`,
     `faces    ${FACE_LABEL[faceMode]}${faceMode === FACE_MODE.safe ? ` (margin ${faceMargin})` : ''}`,
     `pos      ${pos.map(v => v.toFixed(1)).join(', ')}`,
+    `facing   ${playerYaw.toFixed(2)} rad${shiftLock ? ' (shift lock)' : ''}`,
+    `balance  pitch ${playerPitch.toFixed(2)} / roll ${playerRoll.toFixed(2)}`,
     `grounded ${grounded}`,
     `GPU      ${gpuName}`,
   ].join('\n');
@@ -684,17 +799,58 @@ function loop(now) {
 }
 
 // ---------- input (desktop + mobile multi-touch) ----------
+const btnShiftLock = $('btnShiftLock');
+function setShiftLock(enabled) {
+  shiftLock = enabled;
+  btnShiftLock.textContent = shiftLock ? 'Shift Lock: On' : 'Shift Lock (Shift)';
+  btnShiftLock.setAttribute('aria-pressed', String(shiftLock));
+  btnShiftLock.classList.toggle('active', shiftLock);
+
+  if (!shiftLock) {
+    if (document.pointerLockElement === canvas) document.exitPointerLock();
+    return;
+  }
+  if (typeof canvas.requestPointerLock !== 'function') {
+    status('Shift Lock is on, but pointer lock is unavailable; drag to orbit.');
+    return;
+  }
+  let request;
+  try {
+    request = canvas.requestPointerLock();
+  } catch (error) {
+    status(`Shift Lock is on, but pointer lock failed: ${error.message}`);
+    return;
+  }
+  if (request && typeof request.catch === 'function') {
+    request.catch(error => {
+      if (shiftLock) status(`Shift Lock is on, but pointer lock failed: ${error.message}`);
+    });
+  }
+}
+btnShiftLock.addEventListener('click', () => setShiftLock(!shiftLock));
+document.addEventListener('pointerlockchange', () => {
+  pointerLocked = document.pointerLockElement === canvas;
+});
+document.addEventListener('pointerlockerror', () => {
+  if (shiftLock) status('Shift Lock is on, but pointer lock was denied; drag to orbit.');
+});
+
 let camPointerId = null, lastX = 0, lastY = 0;
 canvas.addEventListener('pointerdown', e => {
-  if (camPointerId !== null) return;
+  if (pointerLocked || camPointerId !== null) return;
   camPointerId = e.pointerId;
   lastX = e.clientX; lastY = e.clientY;
   canvas.setPointerCapture(e.pointerId);
 });
 canvas.addEventListener('pointermove', e => {
-  if (e.pointerId !== camPointerId) return;
-  const dx = e.clientX - lastX, dy = e.clientY - lastY;
-  lastX = e.clientX; lastY = e.clientY;
+  let dx, dy;
+  if (pointerLocked) {
+    dx = e.movementX; dy = e.movementY;
+  } else {
+    if (e.pointerId !== camPointerId) return;
+    dx = e.clientX - lastX; dy = e.clientY - lastY;
+    lastX = e.clientX; lastY = e.clientY;
+  }
   yaw -= dx * 0.006;
   pitch = clamp(pitch + dy * 0.004, -0.2, 1.2);
 });
@@ -754,6 +910,10 @@ if (window.innerWidth <= 820) setUiCollapsed(true);
 // Keyboard
 addEventListener('keydown', e => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if ((e.code === 'ShiftLeft' || e.code === 'ShiftRight') && !e.repeat) {
+    setShiftLock(!shiftLock);
+    e.preventDefault();
+  }
   if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space'].includes(e.code)) { keys[e.code] = true; e.preventDefault(); }
   if (e.code === 'KeyR') respawn();
 });
