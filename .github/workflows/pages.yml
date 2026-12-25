@@ -27,6 +27,8 @@ jobs:
           sparse-checkout: obby_gpuface.html
           sparse-checkout-cone-mode: false
       - uses: actions/configure-pages@v5
+        with:
+          enablement: true
       - name: Prepare site
         run: |
           mkdir _site
